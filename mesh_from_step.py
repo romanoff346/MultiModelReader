@@ -20,44 +20,44 @@ import sw18_module as sw
 
 
 # ---------- tessellation STEP -> PolyData (OCP BRepMesh, точная сетка) ----------
+# Примечание по совместимости: в cadquery-ocp >= 7.7 класс Mesh_Builder и метод
+# Poly_Triangulation.Nodes() недоступны — используется BRep_Tool.Triangulation_s
+# + Node(i)/Triangle(i).
 from OCP.BRepMesh import BRepMesh_IncrementalMesh
-from OCP.TopExp import TopExp_Explorer
-from OCP.TopAbs import TopAbs_ShapeEnum
-from OCP.TopoDS import TopoDS
 from OCP.BRep import BRep_Tool
-from OCP.Mesh import Mesh_Builder
+from OCP.TopLoc import TopLoc_Location
 
 
 def _face_to_polydata(face):
-    """TopoDS_Face (уже тесселирован) -> vtkPolyData с меткой FaceId."""
-    builder = Mesh_Builder()
-    exp = TopExp_Explorer(face, TopAbs_ShapeEnum.TopAbs_TRIANGLE)
-    while exp.More():
-        builder.Add(TopoDS.Face_s(exp.Current()))
-        exp.Next()
-    n_tri = builder.NbTriangles()
-    n_nodes = builder.NbNodes()
-    if n_tri == 0:
+    """TopoDS_Face (уже тесселирован) -> vtkPolyData; метку FaceId ставит вызывающий."""
+    tri_mesh = BRep_Tool.Triangulation_s(face, TopLoc_Location())
+    if tri_mesh is None:
+        return None
+    n_nodes = tri_mesh.NbNodes()
+    n_tri = tri_mesh.NbTriangles()
+    if n_tri == 0 or n_nodes == 0:
         return None
     vtk_pts = vtk.vtkPoints()
     vtk_pts.SetNumberOfPoints(n_nodes)
     for i in range(1, n_nodes + 1):
-        p = builder.Node(i)
+        p = tri_mesh.Node(i)
         vtk_pts.SetPoint(i - 1, p.X(), p.Y(), p.Z())
     cells = vtk.vtkCellArray()
-    face_ids = vtk.vtkIntArray()
-    face_ids.SetName("FaceId")
     for t in range(1, n_tri + 1):
-        n1, n2, n3 = builder.Triangle(t)
-        tri = vtk.vtkTriangle()
-        tri.GetPointIds().SetId(0, n1 - 1)
-        tri.GetPointIds().SetId(1, n2 - 1)
-        tri.GetPointIds().SetId(2, n3 - 1)
-        cells.InsertNextCell(tri)
-        face_ids.InsertNextValue(-1)  # заполняется вызывающим
+        tr = tri_mesh.Triangle(t)
+        vt = vtk.vtkTriangle()
+        vt.GetPointIds().SetId(0, tr.Value(1) - 1)
+        vt.GetPointIds().SetId(1, tr.Value(2) - 1)
+        vt.GetPointIds().SetId(2, tr.Value(3) - 1)
+        cells.InsertNextCell(vt)
     pd = vtk.vtkPolyData()
     pd.SetPoints(vtk_pts)
     pd.SetPolys(cells)
+    ids = vtk.vtkIntArray()
+    ids.SetName("FaceId")
+    for _ in range(n_tri):
+        ids.InsertNextValue(-1)  # заполняется вызывающим
+    pd.GetCellData().AddArray(ids)
     return pd, n_tri
 
 
@@ -129,12 +129,29 @@ def main():
     w.mesh = mesh
     if "Normals" not in w.mesh.point_data:
         w.mesh.compute_normals(consistent_normals=True, auto_orient_normals=True, inplace=True)
-    w.projector = sw.ExactSurfaceProjector(w.mesh)
+    # Ограничиваем поверхность-носитель патча гранью G1 (цилиндр C1): иначе
+    # проекция узлов у шва x=0 «перескакивает» на противоположную сторону цилиндра
+    # (нормали там противоположны) и сетка становится вырожденной.
+    cen_all = np.asarray(mesh.cell_centers().points)
+    on_g1 = (np.abs(np.linalg.norm(cen_all[:, [0, 2]], axis=1) - 20.0) < 0.3) & \
+            (cen_all[:, 1] > -58.5) & (cen_all[:, 1] < 58.5)
+    cells_g1 = np.flatnonzero(on_g1)
+    g1_pd = vtk.vtkPolyData()
+    g1_pd.ShallowCopy(mesh)
+    ca = vtk.vtkCellArray()
+    for c in cells_g1:
+        cell = mesh.GetCell(int(c))
+        ca.InsertNextCell(cell.GetNumberOfPoints(), cell.GetPointIds())
+    g1_pd.SetPolys(ca)
+    g1 = pv.PolyData(g1_pd).clean(point_merging=True)
+    g1.compute_normals(consistent_normals=True, auto_orient_normals=True, inplace=True)
+    print(f"[G1] facet гранёного носителя: points={g1.n_points}, tris={g1.n_cells}")
+    w.projector = sw.ExactSurfaceProjector(g1)
     w.snap_tol = 1.2
     w.snap_mode = "SURFACE_ONLY"
     w.corner_points = []
     w.mid_points = [[], [], [], []]
-    w.seg_counts = [[16], [12], [16], [12]]
+    w.seg_counts = [[16], [16], [16], [16]]
     w.internal_splines = []
     w.active_internal_idx = None
     w.spline_bias = 1.0
@@ -163,27 +180,53 @@ def main():
     w.n_h = 4
     w.depth_bias = 1.25
 
-    # --- Face Patch на боковой поверхности C1: кольцо вокруг присоединения C2 ---
-    # Углы: (y=-14,z=+14),(y=+14,z=+14),(y=+14,z=-14),(y=-14,z=-14) на цилиндре R=20 (x>0)
-    def on_c1(y, z):
-        x = np.sqrt(20.0**2 - y**2 - z**2)
-        return w.projector.project_single(np.array([x, y, z]))
+    # --- Face Patch на боковой поверхности C1: квадрат вокруг присоединения C2 ---
+    # Геометрия (по факту model.stp): C1 — цилиндр R=20, ось OY; C2 — цилиндр r=10,
+    # ось OX (x∈[18.4,50]); тороидальные скругления R2 у C1位于 y=±58 (грани 2,3),
+    # зона примыкания C2 к C1 — тор BSPLINE-граней 1/4 в плоскости x≈16.8..22.
+    # Патч строится на G1 (x>0) так, чтобы его границы ложились на рёра
+    # G1|G2 (y=-58), G1|G3 (y=+58), G1|G4 (x=16.8, z<0), G1|G5 (x=16.8, z>0).
+    w._patch_cache_key = None
+    w._patch_cache_val = None
+    w._boundary_cache = None
 
-    corners = [on_c1(-14, 14), on_c1(14, 14), on_c1(14, -14), on_c1(-14, -14)]
+    def ring_c1(y, phi):
+        """Точка на C1: y вдоль оси, phi — азимут от +OX (x=20cos, z=20sin)."""
+        return w.projector.project_single(
+            np.array([20.0 * np.cos(phi), y, 20.0 * np.sin(phi)]))
+
+    def ring_bsp(phi):
+        """Точка на ребре G1|G4/G5: пересечение C1 (R20) с плоскостью x=16.8."""
+        x = 16.8
+        rho = np.sqrt(max(20.0**2 - x**2, 0.0))          # 10.91
+        return w.projector.project_single(np.array([x, rho * np.cos(phi), rho * np.sin(phi)]))
+
+    Y_E, Y_F = -58.0, 58.0            # рёбра торцевых скруглений C1
+    PHI_D = np.arccos(16.8 / 20.0)    # ≈ 0.6067 рад — азимут рёбер G1|G4/G5
+    PHI_M = 0.0                       # середина дуги G1|G4 (z=0)
+    N_ARC = 7                         # сегментов дуговых рёбер (шаг ~2.6 мм < snap_tol)
+
+    # углы: 0=(yE,phiD) 1=(yF,phiD) 2=(yF,-phiD) 3=(yE,-phiD)  [обход против часовой в (y,phi)]
+    corners = [ring_c1(Y_E, PHI_D), ring_c1(Y_F, PHI_D), ring_c1(Y_F, -PHI_D), ring_c1(Y_E, -PHI_D)]
     for c in corners:
         w.corner_points.append(c)
 
-    # Промежуточная точка на каждом ребре — «прижать» к зоне тора (перетянуть границу через скругление)
-    edge_mid_targets = [
-        on_c1(0, 14.0),      # ребро 0: верхняя образующая — к касательной тора
-        on_c1(14.0, 0),      # ребро 1: правая
-        on_c1(0, -14.0),     # ребро 2: нижняя
-        on_c1(-14.0, 0),     # ребро 3: левая
-    ]
-    # сместим середины чуть наружу (к x большего охвата), чтобы патч покрыл торы:
-    # цели задаём на цилиндре R=20 при |y|,|z| <= 14 — уже покрывает зону контакта (y,z ∈ ±12)
+    # Середины рёбер. Нумерация рёбер v18: ребро i идёт от угла i к углу i+1.
+    # edge0: 0->1 : y от -58 до +58 при phi=+phiD  (ребро G1|G4, x=16.8, z>0)
+    # edge1: 1->2 : phi от +phiD к -phiD при y=+58 (дуга G1|G3)
+    # edge2: 2->3 : y от +58 до -58 при phi=-phiD  (ребро G1|G5, x=16.8, z<0)
+    # edge3: 3->0 : phi от -phiD к +phiD при y=-58 (дуга G1|G2)
+    mids = {
+        0: ring_c1(0.0, PHI_D),
+        1: ring_c1(Y_F, 0.0),
+        2: ring_c1(0.0, -PHI_D),
+        3: ring_c1(Y_E, 0.0),
+    }
+    # ЧИСТЫЙ ПРЯМОУГОЛЬНЫЙ ПАТЧ: ровно одна середина на ребро, без dense-цепочек.
+    # Углы лежат точно на пересечениях CAD-рёбер (y=±58 × x=16.8), поэтому границы
+    # сплайнов совпадают с рёбрами G1|G2..G5; внутренние узлы проектируются на G1.
     for e in range(4):
-        w.mid_points[e].append(edge_mid_targets[e])
+        w.mid_points[e].append(mids[e])
 
     grid, es, dr, cons = w._compute_coons_surface_patch(k_neighbors=16, optimize=True)
     print(f"[patch] узлы {grid.shape[0]}x{grid.shape[1]}, snapped-to-plane границы: "
@@ -225,19 +268,24 @@ def main():
             nodes[sel, m, :] = p - (p @ pl.normal - pl.d)[:, None] * pl.normal
     w._limit_layer_turning(nodes, cons)
 
-    sg = pv.StructuredGrid()
-    sg.dimensions = (n_u, n_v, w.n_h + 1)
     jq = None
+
+    def _scaled_jacobian(hm):
+        """ScaledJacobian для hex-сетки через vtkMeshQuality (независимо от версии pyvista)."""
+        qm = vtk.vtkMeshQuality()
+        qm.SetInputDataObject(hm)
+        qm.SetHexQualityMeasureToScaledJacobian()
+        qm.Update()
+        arr = qm.GetOutput().GetCellData().GetArray(0)
+        return np.array([arr.GetValue(i) for i in range(arr.GetNumberOfTuples())])
+
     for flip in (False, True):
         G = np.ascontiguousarray(nodes[::-1, :, :, :]) if flip else nodes
         sgt = pv.StructuredGrid()
         sgt.dimensions = (n_u, n_v, w.n_h + 1)
         sgt.points = G.reshape(-1, 3, order="F")
         hm = sgt.cast_to_unstructured_grid()
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            q = hm.compute_cell_quality(quality_measure="scaled_jacobian")
-        jqa = np.asarray(q["CellQuality"])
+        jqa = _scaled_jacobian(hm)
         if float(np.mean(jqa)) < 0.0:
             continue
         jq = jqa
@@ -250,9 +298,7 @@ def main():
         sgt = pv.StructuredGrid(); sgt.dimensions = (n_u, n_v, w.n_h + 1)
         sgt.points = G.reshape(-1, 3, order="F")
         hex_mesh = sgt.cast_to_unstructured_grid()
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            jq = np.asarray(hex_mesh.compute_cell_quality("scaled_jacobian")["CellQuality"])
+        jq = _scaled_jacobian(hex_mesh)
         nodes_out = G
     print(f"[block] hexes={hex_mesh.n_cells}, ScaledJ min={jq.min():.3f} mean={jq.mean():.3f}")
 
