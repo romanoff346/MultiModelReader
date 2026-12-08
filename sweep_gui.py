@@ -100,8 +100,18 @@ def main():
                                 consistent_normals=True, auto_orient_normals=True,
                                 inplace=False)
 
-    widget = sw18.FacePatchSweepWidget(mesh, snap_tolerance=1.2)
+    # v19: наследник v18 — inward-выдавливание (объёмная валидация), углы на всех
+    # поверхностях, привязка элементов SURFACE/EDGES [T], гладкие Chaikin-сплайны.
+    try:
+        from sweep_widget_v19 import FacePatchSweepWidget
+        print("[gui] widget class: sweep_widget_v19.FacePatchSweepWidget (v19)")
+    except Exception as e:
+        print(f"[warn] v19 недоступен ({e}); fallback на v18")
+        FacePatchSweepWidget = sw18.FacePatchSweepWidget
+
+    widget = FacePatchSweepWidget(mesh, snap_tolerance=1.2)
     print("[gui] Окно запущено. ПКМ по поверхности — углы Face Patch; "
+          "[R] сторона выдавливания | [T] snap SURFACE/EDGES | [N] boundary EDGE/FREE; "
           "клавиши/слайдеры — см. docstring sweep_gui.py или HUD в окне.")
     widget.show()
 

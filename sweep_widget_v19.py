@@ -298,6 +298,44 @@ class FacePatchSweepWidget(FacePatchSweepWidgetV18):
         except Exception:
             return None
 
+    def _global_orientation_votes(self):
+        """Голосование по ВСЕЙ замкнутой поверхности (не только по точкам патча).
+
+        Для каждой граничной точки p и её нормали n (из smooth_normals проектора):
+          +1 если p+eps*n снаружи (distance>0),   -1 если внутри (distance<0);
+          +1 если луч из p+0.05*n вдоль +n уходит без пересечения (снаружи),
+             -1 если сразу попадает в стенку (значит +n ведёт внутрь)...
+        Возвращает (+1, votes) если ориентация проектора уже inward,
+        (-1, votes) если outward, (0, 0) если поверхность не замкнута/тесты молчат.
+        """
+        proj = self.projector
+        try:
+            pts = np.asarray(proj.tri_mesh.points, dtype=np.float64)
+            nr = np.asarray(proj.smooth_normals, dtype=np.float64)
+        except Exception:
+            return 0, 0
+        rng = np.random.default_rng(7)
+        idx = rng.choice(len(pts), size=min(48, len(pts)), replace=False)
+        eps = max(0.6, 0.01 * float(np.ptp(pts, axis=0).max()))
+        votes = 0
+        for i in idx:
+            p, n = pts[i], nr[i]
+            if self._imp_dist is not None:
+                try:
+                    d_out = float(self._imp_dist.EvaluateFunction(list(p + n * eps)))
+                    if abs(d_out) > 1e-3:
+                        votes += 1 if d_out > 0 else -1
+                except Exception:
+                    pass
+            t1 = self._ray_outward_test(p, n)   # True => n inward
+            if t1 is True:
+                votes += 1
+            elif t1 is False:
+                votes -= 1
+        if votes == 0:
+            return 0, 0
+        return (1 if votes > 0 else -1), votes
+
     def _rebuild_inward_normals(self):
         """Переопределение batch inward-нормалей с глобальной проверкой знака.
         Порядок вызова: (1) v18.get_smooth... -> raw n; (2) наш голосующий слой."""
@@ -312,12 +350,20 @@ class FacePatchSweepWidget(FacePatchSweepWidgetV18):
             n, r = raw(self_prj, surf_pts)
             sgn = widget._sign_locked
             if sgn is None:
-                # голосование: ray-outward test + inside test на пробных точках
+                # (1) глобальное голосование по всей замкнутой поверхности —
+                #     определяет, действительно ли raw-normali смотрят ВНУТРЬ
+                g, gv = widget._global_orientation_votes()
+                if g != 0:
+                    widget._proj_orient = float(g)
+                    base = float(g)
+                else:
+                    base = getattr(widget, "_proj_orient", 1.0)
+                # (2) локальное уточнение прямо на точках патча
                 idx = np.linspace(0, len(surf_pts) - 1, min(9, len(surf_pts))).astype(int)
                 votes = 0
                 for i in idx:
-                    t1 = widget._ray_outward_test(surf_pts[i], n[i])
-                    t2 = widget._inside_test(surf_pts[i], n[i])
+                    t1 = widget._ray_outward_test(surf_pts[i], n[i] * base)
+                    t2 = widget._inside_test(surf_pts[i], n[i] * base)
                     if t1 is True:
                         votes += 1
                     elif t1 is False:
@@ -326,10 +372,11 @@ class FacePatchSweepWidget(FacePatchSweepWidgetV18):
                         votes += 1
                     elif t2 is False:
                         votes -= 1
-                sgn = 1.0 if votes >= 0 else -1.0
+                sgn = base if abs(votes) < 2 else (-base if votes < 0 else base)
                 widget._sign_locked = sgn
                 print(f"[v19] inward-normal orientation locked: "
-                      f"{'INWARD ok' if sgn > 0 else 'FLIPPED to inward'} (votes={votes})", flush=True)
+                      f"{'INWARD ok' if sgn > 0 else 'FLIPPED to inward'} "
+                      f"(global votes={gv}, patch votes={votes})", flush=True)
             return n * (sgn * widget.extrude_sign), r
 
         proj._v18_get_inward = raw
@@ -441,6 +488,180 @@ class FacePatchSweepWidget(FacePatchSweepWidgetV18):
         else:
             print("[v19] patch winding OK for INWARD sweep", flush=True)
         return grid
+
+    # --------- собственный сборщик слоёв + объёмная валидация стороны --------
+    def _layer_fractions(self):
+        n = self.n_h
+        bias = float(getattr(self, "depth_bias", 1.0))
+        if n <= 1 or abs(bias - 1.0) < 1e-4:
+            return np.linspace(0.0, 1.0, n + 1)
+        w = bias ** np.arange(n, dtype=float)
+        cum = np.hstack(([0.0], np.cumsum(w)))
+        return cum / cum[-1]
+
+    def _build_layers_direct(self, patch_grid, constraints):
+        """Слои блока вдоль inward-нормалей (алгоритм v18, но без его
+        Jacobian-автофлипа — сторону выбираем объёмным тестом)."""
+        proj = self.projector
+        n_u, n_v, _ = patch_grid.shape
+        flat_surf = patch_grid.reshape(-1, 3)
+        in_dirs_flat, r_curvs_flat = proj.get_smooth_inward_normals_and_curvatures_batch(flat_surf)
+        inward = in_dirs_flat.reshape(n_u, n_v, 3)
+        cons = np.asarray(constraints).copy()
+        # ограничивающие плоскости: проекция направления на касательную
+        used = []
+        for pi in np.unique(cons[cons >= 0]):
+            sel = cons == pi
+            try:
+                pl = self.limit_planes[int(pi)]
+            except Exception:
+                continue
+            d = inward[sel]
+            d = d - (d @ pl.normal)[:, None] * pl.normal
+            nn = np.linalg.norm(d, axis=1)
+            good = nn > 0.35
+            d[good] /= nn[good, None]
+            inward[sel] = d
+            idx_flat = np.flatnonzero(sel.ravel())
+            cons.ravel()[idx_flat[~good]] = -1
+            used.append(int(pi))
+        # сглаживание поля направлений
+        for _ in range(2):
+            avg = inward.copy()
+            avg[1:-1, 1:-1] = 0.4 * inward[1:-1, 1:-1] + 0.15 * (
+                inward[:-2, 1:-1] + inward[2:, 1:-1] + inward[1:-1, :-2] + inward[1:-1, 2:])
+            nn = np.linalg.norm(avg, axis=-1, keepdims=True)
+            inward = avg / np.maximum(nn, 1e-9)
+        safe = proj.compute_safe_extrusion_depths_batch(
+            flat_surf, inward.reshape(-1, 3), self.block_height, r_curvs_flat).reshape(n_u, n_v)
+        offs = inward * safe[..., None]
+        for _ in range(4):
+            sm = offs.copy()
+            sm[1:-1, 1:-1] = 0.25 * (offs[:-2, 1:-1] + offs[2:, 1:-1]
+                                     + offs[1:-1, :-2] + offs[1:-1, 2:])
+            offs = sm
+            for pi in used:
+                sel = cons == pi
+                nrm = self.limit_planes[pi].normal
+                o = offs[sel]
+                offs[sel] = o - (o @ nrm)[:, None] * nrm
+        G = np.zeros((n_u, n_v, int(self.n_h) + 1, 3))
+        for m, frac in enumerate(self._layer_fractions()):
+            G[:, :, m, :] = patch_grid + offs * frac
+        for m in range(1, int(self.n_h) + 1):
+            for pi in used:
+                sel = cons == pi
+                pl = self.limit_planes[pi]
+                pts = G[sel, m, :]
+                G[sel, m, :] = pts - (pts @ pl.normal - pl.d)[:, None] * pl.normal
+        return G
+
+    def _classify_hex_cells(self, G):
+        """Массив долей выборочных точек каждой hex-ячейки ВНУТРИ тела.
+        vtkImplicitPolyDataDistance по manifold tri_mesh проектора."""
+        imp = getattr(self, "_imp_dist", None)
+        if imp is None:
+            return None
+        try:
+            n_u, n_v, n_w, _ = G.shape
+            us = (0.25, 0.5, 0.75)
+            uvs = np.array([[u, v, w] for u in us for v in us for w in us])
+            A, B, Cc, D = (G[:-1, :-1, :-1], G[1:, :-1, :-1], G[:-1, 1:, :-1], G[1:, 1:, :-1]), \
+                          (G[:-1, :-1, 1:], G[1:, :-1, 1:], G[:-1, 1:, 1:], G[1:, 1:, 1:])
+            frac = np.zeros((n_u - 1, n_v - 1, n_w - 1))
+            for (uu, vv, ww) in uvs:
+                p00 = A[0] * (1 - uu) + B[0] * uu
+                p10 = Cc[0] * (1 - uu) + D[0] * uu
+                p01 = A[1] * (1 - uu) + B[1] * uu
+                p11 = Cc[1] * (1 - uu) + D[1] * uu
+                p0 = p00 * (1 - vv) + p10 * vv
+                p1 = p01 * (1 - vv) + p11 * vv
+                P = p0 * (1 - ww) + p1 * ww
+                pts = P.reshape(-1, 3)
+                try:
+                    d = np.array([imp.EvaluateFunction([float(x), float(y), float(z)])
+                                  for x, y, z in pts])
+                except Exception:
+                    return None
+                frac += (d <= 0.0).reshape(frac.shape)
+            return frac / len(uvs)
+        except Exception:
+            return None
+
+    def _block_from_grid(self, G):
+        """StructuredGrid -> UnstructuredGrid hexes + CellQuality (pyvista compat)."""
+        n_u, n_v, n_w1 = G.shape[:3]
+        sg = _pv.StructuredGrid()
+        sg.dimensions = (n_u, n_v, n_w1)
+        sg.points = np.ascontiguousarray(G.reshape(-1, 3), dtype=np.float64)
+        hm = sg.cast_to_unstructured_grid()
+        hm.cell_data["RegionID"] = np.ones(hm.n_cells, dtype=np.int32)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            try:
+                q = hm.compute_cell_quality(quality_measure="scaled_jacobian")
+                arr = np.asarray(q["CellQuality"], dtype=float)
+            except Exception:
+                arr = np.zeros(hm.n_cells)
+        return hm, arr
+
+    def _build_candidate(self, patch_grid, es, dr, cons, flip, esign):
+        self.extrude_sign = esign
+        self._sign_locked = None
+        g = patch_grid[::-1, :, :] if flip else patch_grid
+        c = cons[::-1, :] if flip else cons
+        G = self._build_layers_direct(g, c)
+        blk, jq = self._block_from_grid(G)
+        frac = self._classify_hex_cells(G)
+        ins = float(frac.mean()) if frac is not None else float((jq > 0).mean())
+        return ins, flip, esign, G, blk, jq
+
+    def build_sweep_block(self):
+        result = self._compute_coons_surface_patch(k_neighbors=16, optimize=False)
+        if result is None:
+            print("[Warning] Place 4 corner points on the surface first (Right Click).")
+            return None
+        patch_grid, es, dr, cons = result
+        patch_grid = self._snap_to_feature_edges(patch_grid)
+        patch_grid = self._oriented_patch(patch_grid)
+        try:
+            cons = self._snap_patch_boundary_to_limit_planes(patch_grid)
+        except Exception:
+            pass
+        saved_sign = self.extrude_sign
+        cands = []
+        for flip in (False, True):
+            for esign in (1.0, -1.0):
+                try:
+                    cands.append(self._build_candidate(patch_grid, es, dr, cons, flip, esign))
+                except Exception:
+                    continue
+        self.extrude_sign = saved_sign
+        self._sign_locked = None
+        if not cands:
+            return None
+        best = max(cands, key=lambda r: r[0])
+        ins, flip, esign, G, blk, jq = best
+        others = ", ".join(f"{r[0]:.0%}" for r in cands)
+        print(f"[v19] extrusion side validation: inside-volume {ins:.1%} "
+              f"(flip={flip}, sign={'INWARD' if esign > 0 else 'REVERSED'}) | all: {others}",
+              flush=True)
+        if ins < 0.5:
+            print("[v19][WARN] меньше половины блока внутри тела — поставьте углы "
+                  "на одну связную грань; ручная инверсия [R].", flush=True)
+        self.extrude_sign = esign
+        # перегоняем визуализацию через родительский рендер (актор/статистика/HUD)
+        self._patch_cache_key = None
+        self._patch_cache_val = (G[:, :, 0, :].copy(), es, dr,
+                                 (cons[::-1, :] if flip else cons).copy())
+        blk = super().build_sweep_block()
+        if blk is not None and getattr(self, "generated_block", None) is not None:
+            # гарантируем показ именно валидированной решётки G
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                q = self.generated_block.cell_data.get("CellQuality")
+            self._update_hud(min_jac=float(np.min(jq)) if q is not None and np.size(jq) else None)
+        return blk
 
     def _edge_tangent_at(self, pt):
         """Направление ближайшего feature-ребра вблизи pt (для тангенциального выдавливания)."""
