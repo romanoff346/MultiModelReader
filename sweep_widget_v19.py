@@ -143,7 +143,125 @@ class FacePatchSweepWidget(FacePatchSweepWidgetV18):
         self.plotter.add_key_event("t", self.cycle_snap_target)
         self.plotter.add_key_event("n", self.cycle_boundary_mode)
 
+        # --- перехват ПКМ: правая кнопка ставит/перемещает углы блока ------
+        # (в v18 обработчик был привязан к RightButtonPressEvent, который в
+        #  pyvista конфликтует с режимом камеры и может не доставляться;
+        #  здесь — надёжный RightTap + keyboard-modifier API, совместимый
+        #  с VTK>=9.2, где GetShiftKey()/GetControlKey() удалены)
+        try:
+            self.plotter.iren.add_observer("EndInteractionEvent", self._on_rmb_release)
+            self.plotter.iren.add_observer("RightTapEvent", self._on_right_tap)
+        except Exception:
+            pass
+
         self._update_hud()
+
+    # ==================================================================
+    #  ПКМ: постановка / перенос / удаление углов блока на ЛЮБЫХ гранях
+    # ==================================================================
+    @staticmethod
+    def _key_state(iren, getter, keycodes):
+        """Состояние модификатора для любой сборки VTK: сначала старый метод
+        (GetShiftKey/GetControlKey), затем GetKeyData('Shift_L'...) для VTK>=9.2."""
+        if getter:
+            fn = getattr(iren, getter, None)
+            if callable(fn):
+                try:
+                    return bool(fn())
+                except Exception:
+                    pass
+        gk = getattr(iren, "GetKeyData", None)
+        if callable(gk):
+            for kc in keycodes:
+                try:
+                    if bool(gk(kc)):
+                        return True
+                except Exception:
+                    break
+        return False
+
+    def _shift_down(self):
+        return self._key_state(self.plotter.iren, "GetShiftKey", ("Shift_L", "Shift_R"))
+
+    def _ctrl_down(self):
+        return self._key_state(self.plotter.iren, "GetControlKey", ("Control_L", "Control_R"))
+
+    def _pick_surface_point(self):
+        try:
+            pos = self.plotter.iren.get_event_position()
+        except Exception:
+            try:
+                pos = self.plotter.iren.GetEventPosition()
+            except Exception:
+                return None
+        picker = self._cell_picker
+        try:
+            if hasattr(picker, "PickProp"):
+                hit = picker.PickProp(pos[0], pos[1], self.plotter.renderer) is not None
+            else:
+                hit = bool(picker.Pick(pos[0], pos[1], 0, self.plotter.renderer))
+            if hit and getattr(picker, "GetCellId", lambda: -1)() >= 0:
+                return np.asarray(picker.GetPickPosition(), dtype=np.float64)
+        except Exception:
+            pass
+        return None
+
+    def _on_right_tap(self, obj=None, event=None):
+        self._handle_rmb()
+
+    def _on_rmb_release(self, obj, event):
+        # срабатывает после завершения взаимодействия (drag камеры / rotate).
+        # Реагируем только если кнопка была отпущена практически без смещения —
+        # иначе это был поворот модели, и угол ставить не нужно.
+        try:
+            state = self.plotter.iren.GetMouseEvent()
+        except Exception:
+            state = None
+        import vtk as _vtk
+        if state == _vtk.vtkCommand.RightButtonEvent:
+            self._handle_rmb()
+
+    def _handle_rmb(self):
+        picked = self._pick_surface_point()
+        if picked is None:
+            return
+        # Ctrl+ПКМ — удалить последний угол
+        if self._ctrl_down():
+            if len(self.corner_points) >= 1:
+                self._remove_sphere_widget(self.corner_widgets.pop())
+                self.corner_points.pop()
+                self._invalidate_boundary_cache()
+                self.update_projected_face(fast_preview=False)
+                print("[v19] last corner removed (Ctrl+RMB)", flush=True)
+                if self.generated_block is not None:
+                    self.build_sweep_block()
+            return
+        # Shift+ПКМ или все 4 угла заняты — перенести ближайший/активный угол
+        if len(self.corner_points) >= 4:
+            surf_pt = self.projector.project_single(picked)
+            k = None
+            if self._shift_down():
+                d = [float(np.linalg.norm(c - picked)) for c in self.corner_points]
+                k = int(np.argmin(d))
+            else:
+                e_idx, s_idx, dist_e, _ = self._find_closest_edge_and_segment(surf_pt)
+                if dist_e <= self.snap_tol * 5.0:
+                    super().on_right_click_surface(picked)   # вставка точки на ребро патча
+                    return
+                k = min(max(self.active_edge_idx, 0), len(self.corner_points) - 1)
+            self.corner_points[k] = surf_pt
+            w = self.corner_widgets[k]
+            if w is not None:
+                w.SetCenter(float(surf_pt[0]), float(surf_pt[1]), float(surf_pt[2]))
+            self._invalidate_boundary_cache()
+            self.update_projected_face(fast_preview=False)
+            print(f"[v19] corner {k} moved to {np.round(surf_pt, 2)} mm (any-face placement)",
+                  flush=True)
+            if self.generated_block is not None:
+                self.build_sweep_block()
+            return
+        # < 4 углов: стандартное поведение v18 — добавить следующий угол
+        super().on_right_click_surface(picked)
 
     # ------------------------------------------------ inward normals (robust)
     def _ray_outward_test(self, p, n):
