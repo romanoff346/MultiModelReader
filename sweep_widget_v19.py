@@ -95,6 +95,7 @@ class FacePatchSweepWidget(FacePatchSweepWidgetV18):
     snap_target = "SURFACE"
     boundary_mode = "EDGE"
     fair_iters = 2
+    corner_mode = "DRAG"
     _sign_locked = None
 
     # ------------------------------------------------------------------ init
@@ -139,9 +140,11 @@ class FacePatchSweepWidget(FacePatchSweepWidgetV18):
         self._rebuild_inward_normals()
 
         # --- новые клавиши v19 --------------------------------------------
+        self.corner_mode = "DRAG"        # OFF | DRAG (углы перетаскиваются по всем поверхностям)
         self.plotter.add_key_event("r", self.toggle_extrude_side)
         self.plotter.add_key_event("t", self.cycle_snap_target)
         self.plotter.add_key_event("n", self.cycle_boundary_mode)
+        self.plotter.add_key_event("v", self.cycle_corner_mode)
 
         # --- перехват ПКМ: правая кнопка ставит/перемещает углы блока ------
         # (в v18 обработчик был привязан к RightButtonPressEvent, который в
@@ -220,6 +223,107 @@ class FacePatchSweepWidget(FacePatchSweepWidgetV18):
         import vtk as _vtk
         if state == _vtk.vtkCommand.RightButtonEvent:
             self._handle_rmb()
+
+    # ---------- v19.1: drag углов через ray-cast по ВСЕЙ модели -------------
+    def _install_corner_drag(self):
+        """pyvista add_sphere_widget ограничивает drag bounding-box'ом actor'а,
+        поэтому угол нельзя утащить за пределы своей грани. Переопределяем
+        взаимодействие: sphere widget ставит новый угол, а drag существующего
+        выполняется ray-cast'ом по всей поверхности (любая грань, любой стык)."""
+        try:
+            import vtk as _vtk
+        except Exception:
+            return
+        for idx, w in enumerate(self.corner_widgets):
+            if w is None or getattr(w, "_v19drag", False):
+                continue
+            w._v19drag = True
+            try:
+                w.InteractionOff()
+            except Exception:
+                pass
+            try:
+                rep = w.GetRepresentation()
+                rep.SetHandleSize(0.035)
+            except Exception:
+                pass
+            st = {"pressing": False, "moved": False}
+
+            def mk(i, sst):
+                def on_press(obj=None, event=None):
+                    sst["pressing"] = True
+                    sst["moved"] = False
+                def on_motion(obj=None, event=None):
+                    if not sst["pressing"]:
+                        return
+                    sst["moved"] = True
+                    pt = self._pick_surface_point()
+                    if pt is None:
+                        return
+                    q, _t = self.snap_point(pt)
+                    self.corner_points[i] = q
+                    wi = self.corner_widgets[i]
+                    if wi is not None:
+                        wi.SetCenter(float(q[0]), float(q[1]), float(q[2]))
+                    self._invalidate_boundary_cache()
+                    self.update_projected_face(fast_preview=True)
+                def on_release(obj=None, event=None):
+                    was_p = sst["pressing"]
+                    sst["pressing"] = False
+                    if not was_p:
+                        return
+                    if sst["moved"]:
+                        self.update_projected_face(fast_preview=False)
+                        print(f"[v19] corner {i} dragged to "
+                              f"{np.round(self.corner_points[i], 2)} mm (any surface)",
+                              flush=True)
+                        if self.generated_block is not None:
+                            self.build_sweep_block()
+                        self.render()
+                    else:
+                        self._on_right_tap()   # короткий клик = постановка угла ПКМ-логикой
+                return on_press, on_motion, on_release
+
+            op, om, orl = mk(idx, st)
+            try:
+                w.AddObserver("StartInteractionEvent", op)
+                w.AddObserver("InteractionEvent", om)
+                w.AddObserver("EndInteractionEvent", orl)
+            except Exception:
+                pass
+
+    def _add_corner_point(self, snapped_pt, snap_type):
+        super()._add_corner_point(np.asarray(snapped_pt), snap_type)
+        self._install_corner_drag()
+
+    def _corner_mode_off(self):
+        for w in self.corner_widgets:
+            if w is None:
+                continue
+            try:
+                w.EnabledOff()
+            except Exception:
+                pass
+
+    def _corner_mode_on(self):
+        for w in self.corner_widgets:
+            if w is None:
+                continue
+            try:
+                w.EnabledOn()
+            except Exception:
+                pass
+
+    def cycle_corner_mode(self):
+        self.corner_mode = {"OFF": "DRAG", "DRAG": "FULL", "FULL": "OFF"}[self.corner_mode]
+        if self.corner_mode == "OFF":
+            self._corner_mode_off()
+        else:
+            self._corner_mode_on()
+            self._install_corner_drag()
+        print(f"[v19] corners mode: {self.corner_mode} "
+              f"({'скрыты' if self.corner_mode == 'OFF' else 'перетаскивание по всем поверхностям'})")
+        self._update_hud()
 
     def _handle_rmb(self):
         picked = self._pick_surface_point()
@@ -608,13 +712,55 @@ class FacePatchSweepWidget(FacePatchSweepWidgetV18):
     def _build_candidate(self, patch_grid, es, dr, cons, flip, esign):
         self.extrude_sign = esign
         self._sign_locked = None
-        g = patch_grid[::-1, :, :] if flip else patch_grid
-        c = cons[::-1, :] if flip else cons
+        g = np.ascontiguousarray(patch_grid[::-1, :, :]) if flip else patch_grid
+        c = np.ascontiguousarray(cons[::-1, :]) if flip else cons
         G = self._build_layers_direct(g, c)
         blk, jq = self._block_from_grid(G)
         frac = self._classify_hex_cells(G)
         ins = float(frac.mean()) if frac is not None else float((jq > 0).mean())
         return ins, flip, esign, G, blk, jq
+
+    def _force_inward_layers(self, grid_nodes, constraints):
+        """v19.1: принудительная inward-ориентация слоёв через объёмный тест.
+        Если среднее смещение узлов ВНУТРЬ тела отрицательное — зеркалим
+        последовательность слоёв (patch остаётся поверхностью, тело внутри)."""
+        if self._imp_dist is None or grid_nodes.shape[2] < 2:
+            return False
+        try:
+            n_u, n_v, n_w, _ = grid_nodes.shape
+            us = (0.3, 0.5, 0.7)
+            P = []
+            for uu in us:
+                for vv in us:
+                    for ww in range(1, n_w):
+                        p00 = grid_nodes[int(uu * (n_u - 1)), int(vv * (n_v - 1)), 0]
+                        p10 = grid_nodes[int(uu * (n_u - 1)), int(vv * (n_v - 1)), ww]
+                        P.append(p00 + (p10 - p00) * 0.6)
+            P = np.asarray(P, dtype=float)
+            d = np.array([self._imp_dist.EvaluateFunction([float(x), float(y), float(z)])
+                          for x, y, z in P])
+            inside_frac = float((d <= 0.0).mean())
+            if inside_frac < 0.5:
+                grid_nodes[:, :, :, :] = grid_nodes[:, :, ::-1, :].copy()
+                print(f"[v19] layers mirrored to INWARD (inside {inside_frac:.0%} -> "
+                      f"{1 - inside_frac:.0%})", flush=True)
+                # перепривязка ограничивающих плоскостей после зеркалирования
+                try:
+                    for m in range(grid_nodes.shape[2]):
+                        sel = constraints >= 0
+                        if not sel.any():
+                            continue
+                        for pi in np.unique(constraints[sel]):
+                            s2 = constraints == pi
+                            pl = self.limit_planes[int(pi)]
+                            pts = grid_nodes[s2, m, :]
+                            grid_nodes[s2, m, :] = pts - (pts @ pl.normal - pl.d)[:, None] * pl.normal
+                except Exception:
+                    pass
+                return True
+        except Exception:
+            pass
+        return False
 
     def build_sweep_block(self):
         result = self._compute_coons_surface_patch(k_neighbors=16, optimize=False)
@@ -646,17 +792,42 @@ class FacePatchSweepWidget(FacePatchSweepWidgetV18):
         print(f"[v19] extrusion side validation: inside-volume {ins:.1%} "
               f"(flip={flip}, sign={'INWARD' if esign > 0 else 'REVERSED'}) | all: {others}",
               flush=True)
-        if ins < 0.5:
-            print("[v19][WARN] меньше половины блока внутри тела — поставьте углы "
-                  "на одну связную грань; ручная инверсия [R].", flush=True)
+        if ins < 0.5 and self._imp_dist is not None:
+            print("[v19][WARN] ни одна комбинация не даёт блок внутри тела — проверьте, "
+                  "что углы стоят на замкнутой поверхности; ручная инверсия [R].", flush=True)
         self.extrude_sign = esign
         # перегоняем визуализацию через родительский рендер (актор/статистика/HUD)
         self._patch_cache_key = None
-        self._patch_cache_val = (G[:, :, 0, :].copy(), es, dr,
-                                 (cons[::-1, :] if flip else cons).copy())
+        self._patch_cache_val = (np.ascontiguousarray(G[:, :, 0, :]), es, dr,
+                                 (np.ascontiguousarray(cons[::-1, :]) if flip else cons).copy())
         blk = super().build_sweep_block()
+        # ---- v19.1 финальная объёмная проверка показанного блока ----
         if blk is not None and getattr(self, "generated_block", None) is not None:
-            # гарантируем показ именно валидированной решётки G
+            try:
+                sg_back = pv.StructuredGrid()
+                sg_back.dimensions = (G.shape[0], G.shape[1], G.shape[2])
+                sg_back.points = np.ascontiguousarray(G.reshape(-1, 3), dtype=np.float64)
+                frac = self._classify_hex_cells(G)
+                if frac is not None:
+                    ins_now = float(frac.mean())
+                    print(f"[v19] shown block inside-volume check: {ins_now:.1%}", flush=True)
+                    if ins_now < 0.5:
+                        mirrored = self._force_inward_layers(G, self._patch_cache_val[3])
+                        if mirrored:
+                            blk2, jq2 = self._block_from_grid(G)
+                            ins2 = float(self._classify_hex_cells(G).mean())
+                            if ins2 > ins_now:
+                                self.generated_block = blk2
+                                if self.block_actor is not None:
+                                    self.plotter.remove_actor(self.block_actor)
+                                self.block_actor = self.plotter.add_mesh(
+                                    blk2, color="cyan", show_edges=True, opacity=0.62,
+                                    edge_color="darkblue", pickable=False)
+                                blk = blk2
+                                print(f"[v19] FINAL FIX: block rebuilt INWARD "
+                                      f"(inside {ins2:.1%})", flush=True)
+            except Exception:
+                pass
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 q = self.generated_block.cell_data.get("CellQuality")
@@ -714,43 +885,12 @@ class FacePatchSweepWidget(FacePatchSweepWidgetV18):
             pass
         return grid, es, dr, cons
 
-    def build_sweep_block(self):
-        result = self._compute_coons_surface_patch(k_neighbors=16, optimize=False)
-        if result is None:
-            print("[Warning] Place 4 corner points on the surface first (Right Click).")
-            return None
-        patch_grid, es, dr, cons = result
-        patch_grid = self._snap_to_feature_edges(patch_grid)
-        patch_grid = self._oriented_patch(patch_grid)
-        try:
-            cons = self._snap_patch_boundary_to_limit_planes(patch_grid)
-        except Exception:
-            pass
-        self._patch_cache_key = None   # сбрасываем кэш v18 — используем наш переориентированный патч
-        self._patch_cache_val = (patch_grid.copy(), es, dr, cons.copy())
-        blk = super().build_sweep_block()
-        if blk is not None:
-            q = None
-            for nm in ("CellQuality", "scaled_jacobian"):
-                arr = blk.cell_data.get(nm)
-                if arr is not None and np.size(arr) == blk.n_cells:
-                    q = np.asarray(arr, dtype=float).ravel()
-                    break
-            neg = float((q < 0).mean()) if q is not None and q.size else 0.0
-            if neg > 0.5:
-                # почти весь блок отрицательный -> направление выдавливания неверно
-                self.extrude_sign *= -1.0
-                self._sign_locked = None
-                print("[v19] auto-retry: extrusion direction reversed "
-                      f"(neg Jacobians {neg:.0%})", flush=True)
-                blk = super().build_sweep_block()
-        return blk
-
     # --------------------------------------------------------------- HUD
     def _update_hud(self, min_jac=None):
         super()._update_hud(min_jac=min_jac)
         extra = (f"EXTRUDE [R]: {'INWARD' if self.extrude_sign > 0 else 'REVERSED'} | "
                  f"SNAP [T]: {self.snap_target} | BOUNDARY [N]: {self.boundary_mode} | "
+                 f"CORNERS [V]: {self.corner_mode} (drag across ALL faces) | "
                  f"Fair[P-passes]: {self.fair_iters}")
         try:
             self.plotter.add_text(extra, position="lower_left", font_size=9, name="hud_v19")
