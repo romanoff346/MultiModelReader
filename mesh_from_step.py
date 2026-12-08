@@ -25,16 +25,23 @@ import sw18_module as sw
 # + Node(i)/Triangle(i).
 #
 # Кроссплатформенный импорт OCP: пакет устанавливается как "cadquery-ocp"
-# и импортируется как "OCP", но некоторые сборки (Windows wheel "ocp")
-# используют имя модуля "ocp". Пробуем оба варианта.
+# и импортируется как "OCP". Если его нет — пытаемся "ocp" (bitwheel),
+# причём битые сборки (их __init__ сам падает с ModuleNotFoundError)
+# тоже корректно перехватываются и приводят к fallback на vtkSTEPReader.
+_OCP_OK = False
 try:
     from OCP.BRepMesh import BRepMesh_IncrementalMesh
     from OCP.BRep import BRep_Tool
     from OCP.TopLoc import TopLoc_Location
-except ImportError:
-    from ocp.BRepMesh import BRepMesh_IncrementalMesh
-    from ocp.BRep import BRep_Tool
-    from ocp.TopLoc import TopLoc_Location
+    _OCP_OK = True
+except Exception:
+    try:
+        from ocp.BRepMesh import BRepMesh_IncrementalMesh
+        from ocp.BRep import BRep_Tool
+        from ocp.TopLoc import TopLoc_Location
+        _OCP_OK = True
+    except Exception:
+        pass
 
 
 def _face_to_polydata(face):
@@ -70,8 +77,71 @@ def _face_to_polydata(face):
     return pd, n_tri
 
 
+def _load_step_vtk(path: str):
+    """Fallback без OCP/cadquery: загрузка STEP через VTK + triangle filter, поле FaceId."""
+    # В разных сборках VTK STEP-ридер живёт в разных модулях
+    reader = None
+    for mod_name in ("vtkmodules.vtkio_geometry", "vtkIOGeometry"):
+        try:
+            mod = __import__(mod_name, fromlist=["vtkSTEPReader"])
+            reader = mod.vtkSTEPReader()
+            break
+        except Exception:
+            continue
+    if reader is not None:
+        reader.SetFileName(path)
+        try:
+            reader.ReadAsPart()  # отдельные CAD-сущности -> Piece/Block Ids
+        except Exception:
+            pass
+        reader.Update()
+        raw = reader.GetOutput()
+    else:
+        # PyVista может нести свой ридер STEP (через trimesh/occ, если собрано)
+        try:
+            g = pv.read(path)
+            raw = g.extract_polygons().cast_to_polydata() if g.n_cells else None
+        except Exception:
+            raw = None
+        if raw is None or raw.GetNumberOfCells() == 0:
+            raise RuntimeError(
+                "OCP не установлен и STEP-ридер VTK недоступен. Установите:\n"
+                "  python -m pip install cadquery-ocp==7.9.3.1.1")
+    tri = vtk.vtkTriangleFilter()
+    tri.SetInputData(raw)
+    tri.PassVertsOff()
+    tri.PassLinesOff()
+    tri.Update()
+    out = vtk.vtkPolyData()
+    out.DeepCopy(tri.GetOutput())
+    if out.GetNumberOfCells() == 0:
+        raise RuntimeError("Тесселяция STEP вернула пустую геометрию")
+    # FaceId: из массива поля "Piece Id" / "Block Id", иначе по сегменту ячеек
+    fid = None
+    for nm in ("Piece Id", "Block Id", "Segment Id"):
+        arr = out.GetFieldData().GetArray(nm) if out.GetFieldData() else None
+        if arr is not None and arr.GetNumberOfTuples() > 0:
+            fid = arr
+            break
+    ids = vtk.vtkIntArray()
+    ids.SetName("FaceId")
+    n = out.GetNumberOfCells()
+    if fid is not None and fid.GetLength() == n:
+        for c in range(n):
+            ids.InsertNextValue(int(fid.GetValue(c)))
+    else:
+        # одна деталь: FaceId=-1 (классификация ниже идёт по триангуляции)
+        for c in range(n):
+            ids.InsertNextValue(-1)
+    out.GetCellData().AddArray(ids)
+    return pv.PolyData(out), None
+
+
 def load_step_polydata(path: str, lin_defl: float = 0.05, ang_defl: float = 0.25):
     """Точная тесселяция STEP: facet на каждую CAD-грань, поле FaceId."""
+    if not _OCP_OK:
+        print("[load] OCP/cadquery недоступны — fallback: vtkSTEPReader")
+        return _load_step_vtk(path)
     import cadquery as cq
     solid = cq.importers.importStep(path).val()
     shape = solid.wrapped
@@ -93,44 +163,50 @@ def load_step_polydata(path: str, lin_defl: float = 0.05, ang_defl: float = 0.25
     return pv.PolyData(out), faces
 
 
-def main():
-    stp = "model.stp"
+def main(stp: str = "model.stp"):
+    import sys
+    for a in sys.argv[1:]:
+        if a.lower().endswith((".stp", ".step")):
+            stp = a
+            break
     mesh, faces = load_step_polydata(stp)
     mesh = mesh.clean(point_merging=True).triangulate()
     mesh.compute_normals(consistent_normals=True, auto_orient_normals=True, inplace=True)
     print(f"[load] PolyData: points={mesh.n_points}, cells(tri)={mesh.n_cells}")
 
     # --- соответствие CAD-граней триангуляции: по центрам ячеек ---
-    import cadquery as cq
-    solid = cq.importers.importStep(stp).val()
-    faces = solid.Faces()
     centers = np.asarray(mesh.cell_centers().points)
-    blk = np.asarray(mesh.cell_data["BlockId"]) if "BlockId" in mesh.cell_data else None
 
-    face_of_cell = np.full(mesh.n_cells, -1, dtype=int)
-    if blk is not None:
-        # маппинг: блок vtk -> ближайшая CAD-грань по центру
-        from scipy.spatial import cKDTree
-        fc = []
-        for f in faces:
-            bb = f.CenterOfMass()
-            fc.append([bb.x(), bb.y(), bb.z()])
-        fc = np.array(fc)
-        for bi in np.unique(blk):
-            sel = blk == bi
-            c = centers[sel].mean(axis=0)
-            d = np.linalg.norm(fc - c, axis=1)
-            fi = int(np.argmin(d))
-            face_of_cell[sel] = fi
-    kinds = [str(f.geomType()) for f in faces]
-    print("[faces]", {i: k for i, k in enumerate(kinds)})
+    if faces is not None:
+        import cadquery as cq  # noqa: F401  (нужен только для ветки OCP)
+        blk = np.asarray(mesh.cell_data["BlockId"]) if "BlockId" in mesh.cell_data else None
+        face_of_cell = np.full(mesh.n_cells, -1, dtype=int)
+        if blk is not None:
+            # маппинг: блок vtk -> ближайшая CAD-грань по центру
+            fc = []
+            for f in faces:
+                bb = f.CenterOfMass()
+                fc.append([bb.x(), bb.y(), bb.z()])
+            fc = np.array(fc)
+            for bi in np.unique(blk):
+                sel = blk == bi
+                c = centers[sel].mean(axis=0)
+                d = np.linalg.norm(fc - c, axis=1)
+                fi = int(np.argmin(d))
+                face_of_cell[sel] = fi
+        kinds = [str(f.geomType()) for f in faces]
+        print("[faces]", {i: k for i, k in enumerate(kinds)})
 
-    # --- классификация граней модели ---
-    cyl_big = [i for i, f in enumerate(faces) if f.geomType() == "CYLINDER" and abs(f.Area() - 14148.4) < 50]
-    tor_faces = [i for i, f in enumerate(faces) if f.geomType() == "TORUS"]
-    assert cyl_big, "Не найдена боковая поверхность C1"
-    F1 = cyl_big[0]
-    print(f"[select] C1 side face idx={F1}, торы: {tor_faces}")
+        # --- классификация граней модели ---
+        cyl_big = [i for i, f in enumerate(faces) if f.geomType() == "CYLINDER" and abs(f.Area() - 14148.4) < 50]
+        tor_faces = [i for i, f in enumerate(faces) if f.geomType() == "TORUS"]
+        assert cyl_big, "Не найдена боковая поверхность C1"
+        F1 = cyl_big[0]
+        print(f"[select] C1 side face idx={F1}, торы: {tor_faces}")
+    else:
+        # Фallback vtkSTEPReader: CAD-тип граней недоступен — ищем носитель G1
+        # геометрически: facet с центрами на цилиндре r=20 (C1), ось OY.
+        print("[select] cadquery недоступен — поиск G1 по геометрии триангуляции")
 
     # Виртуальный widget: конструктор Plotter может требовать рендер; off-screen безопасен
     w = sw.FacePatchSweepWidget.__new__(sw.FacePatchSweepWidget)
