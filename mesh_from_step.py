@@ -23,9 +23,18 @@ import sw18_module as sw
 # Примечание по совместимости: в cadquery-ocp >= 7.7 класс Mesh_Builder и метод
 # Poly_Triangulation.Nodes() недоступны — используется BRep_Tool.Triangulation_s
 # + Node(i)/Triangle(i).
-from OCP.BRepMesh import BRepMesh_IncrementalMesh
-from OCP.BRep import BRep_Tool
-from OCP.TopLoc import TopLoc_Location
+#
+# Кроссплатформенный импорт OCP: пакет устанавливается как "cadquery-ocp"
+# и импортируется как "OCP", но некоторые сборки (Windows wheel "ocp")
+# используют имя модуля "ocp". Пробуем оба варианта.
+try:
+    from OCP.BRepMesh import BRepMesh_IncrementalMesh
+    from OCP.BRep import BRep_Tool
+    from OCP.TopLoc import TopLoc_Location
+except ImportError:
+    from ocp.BRepMesh import BRepMesh_IncrementalMesh
+    from ocp.BRep import BRep_Tool
+    from ocp.TopLoc import TopLoc_Location
 
 
 def _face_to_polydata(face):
@@ -136,14 +145,24 @@ def main():
     on_g1 = (np.abs(np.linalg.norm(cen_all[:, [0, 2]], axis=1) - 20.0) < 0.3) & \
             (cen_all[:, 1] > -58.5) & (cen_all[:, 1] < 58.5)
     cells_g1 = np.flatnonzero(on_g1)
-    g1_pd = vtk.vtkPolyData()
-    g1_pd.ShallowCopy(mesh)
+    # Извлекаем полигоны граней G1 через массивы связности VTK 9.4
+    # (GetOffsetsArray/GetConnectivityArray; без устаревшего GetData)
+    import vtk.util.numpy_support as vnp
+    polys = mesh.GetPolys()
+    offsets = vnp.vtk_to_numpy(polys.GetOffsetsArray())      # [0, n0, n0+n1, ...]
+    conn = vnp.vtk_to_numpy(polys.GetConnectivityArray())   # flat point ids
+    cells_g1_list = []
+    for cid in np.flatnonzero(on_g1):
+        a, b = int(offsets[cid]), int(offsets[cid + 1])
+        cells_g1_list.append(conn[a:b])
     ca = vtk.vtkCellArray()
-    for c in cells_g1:
-        cell = mesh.GetCell(int(c))
-        ca.InsertNextCell(cell.GetNumberOfPoints(), cell.GetPointIds())
+    for cids in cells_g1_list:
+        ca.InsertNextCell(len(cids), cids.astype(np.int64))
+    g1_pd = vtk.vtkPolyData()
+    g1_pd.SetPoints(mesh.GetPoints())
     g1_pd.SetPolys(ca)
-    g1 = pv.PolyData(g1_pd).clean(point_merging=True)
+    g1_raw = pv.PolyData(g1_pd)
+    g1 = g1_raw.clean(point_merging=True)
     g1.compute_normals(consistent_normals=True, auto_orient_normals=True, inplace=True)
     print(f"[G1] facet гранёного носителя: points={g1.n_points}, tris={g1.n_cells}")
     w.projector = sw.ExactSurfaceProjector(g1)
@@ -170,6 +189,19 @@ def main():
     w.plane_snap_enabled = True
     w.plane_snap_tol = 1.0
     w.limit_planes = w._detect_limit_planes()
+    # Fallback: носитель G1 — только цилиндр C1 (без торцевых плоскостей PLANE),
+    # поэтому автодетект опорных плоскостей пуст. Добавляем торцы модели
+    # y=-60/+60 вручную (для снапа границы патча к рёбрам G1|G2, G1|G3).
+    if not w.limit_planes:
+        for ny, dy in ((-1.0, -60.0), (1.0, 60.0)):
+            n = np.array([0.0, ny, 0.0])
+            d = dy * ny  # центр масс точек торца на n·x = d
+            pts = cen_all[np.abs(cen_all[:, 1] - dy) < 0.5]
+            if len(pts) == 0:
+                pts = cen_all[(np.abs(np.linalg.norm(cen_all[:, [0, 2]], axis=1) - 20.0) < 0.3) &
+                              (np.abs(cen_all[:, 1] - dy) < 2.0)]
+            w.limit_planes.append(sw.LimitPlane(n, float(d), pts, area=400.0))
+        print(f"[planes] fallback: добавлены торцевые плоскости y=±60")
     print(f"[planes] обнаружено опорных плоскостей: {len(w.limit_planes)}")
     for pl in w.limit_planes:
         print(f"   n={np.round(pl.normal,3)} d={pl.d:.2f} area={pl.area:.0f}")
@@ -308,7 +340,8 @@ def main():
     surf = pv.StructuredGrid()
     surf.dimensions = (n_u, n_v, 1)
     surf.points = grid.reshape(-1, 3, order="F")
-    surf.save("patch_surface.vtu")
+    # StructuredGrid не сохраняет .vtu — конвертируем в UnstructuredGrid (полигоны)
+    surf.cast_to_unstructured_grid().save("patch_surface.vtu")
     print("[save] sweep_block.vtu, patch_surface.vtu")
 
     # контроль: максимальное отклонение узлов блока от поверхности (для поверхностного слоя)
